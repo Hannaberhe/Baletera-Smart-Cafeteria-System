@@ -1,0 +1,1154 @@
+// ۝============================================================
+//  BALETERA SMART CAFETERIA SYSTEM
+//  Complete Project - All Members Contribution
+// ۝============================================================
+
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <cctype>
+#include <iomanip>
+#include <cstring>
+#include "sqlite3.h"
+
+using namespace std;
+
+// ۝============================================================
+//  STRUCTURES
+// ۝============================================================
+
+struct User {
+    char studentID[10];
+    char name[26];
+    char phone[11];
+    string password;
+};
+
+struct Food {
+    string name;
+    float price;
+    int preparationTime;
+};
+
+struct Order {
+    int orderNumber;
+    string studentID;
+    string customerName;
+    string customerPhone;
+    string foods[10];
+    int quantities[10];
+    int preparationTimes[10];
+    int foodCount;
+    float totalPrice;
+    bool prepared;
+    bool pickedUp;
+    int estimatedTime;
+    int day;
+    int week;
+    int month;
+};
+
+// ۝============================================================
+//  GLOBAL VARIABLES
+// ۝============================================================
+
+int currentDay = 1;
+int currentWeek = 1;
+int currentMonth = 1;
+int orderCounter = 0;
+
+const string CAFETERIA_NAME = "Central Cafeteria";
+const string DEFAULT_ADMIN_PASS = "admin123";
+
+sqlite3* db = nullptr;
+const string DB_NAME = "central_cafeteria.db";
+
+// ۝============================================================
+//  UTILITY FUNCTIONS
+// ۝============================================================
+
+string toUpperStr(const string& s) {
+    string r = s;
+    for (char& c : r) c = (char)toupper((unsigned char)c);
+    return r;
+}
+
+void pressEnter() {
+    cout << "\n  Press Enter to continue...";
+    cin.ignore(1000000, '\n');
+    cin.get();
+}
+
+void printLine(char ch = '-', int len = 60) {
+    cout << string(len, ch) << "\n";
+}
+
+void printHeader(const string& title) {
+    cout << "\n";
+    printLine('=');
+    cout << "  " << CAFETERIA_NAME << "\n";
+    cout << "  " << title << "\n";
+    printLine('=');
+}
+
+int getInt(const string& prompt, int lo, int hi) {
+    while (true) {
+        cout << prompt;
+        string s;
+        getline(cin, s);
+        bool ok = true;
+        if (s.empty()) ok = false;
+        for (char c : s) if (!isdigit((unsigned char)c)) { ok = false; break; }
+        if (ok) {
+            try {
+                long long v = stoll(s);
+                if (v >= lo && v <= hi) return (int)v;
+            } catch (...) {}
+        }
+        cout << "  Please enter a number between " << lo << " and " << hi << ".\n";
+    }
+}
+
+string getLineInput(const string& prompt) {
+    cout << prompt;
+    string s;
+    getline(cin, s);
+    return s;
+}
+
+// ۝============================================================
+//  DATABASE INITIALIZATION
+// ۝============================================================
+
+bool initializeDatabase() {
+    int rc = sqlite3_open(DB_NAME.c_str(), &db);
+    if (rc) {
+        cerr << " Error opening database: " << sqlite3_errmsg(db) << endl;
+        return false;
+    }
+
+    cout << " Database opened successfully.\n";
+
+    sqlite3_exec(db, "PRAGMA foreign_keys = ON;", nullptr, nullptr, nullptr);
+
+    const char* createTables = R"(
+        CREATE TABLE IF NOT EXISTS Users (
+            user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            studentID TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            password TEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS Foods (
+            food_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            price REAL NOT NULL,
+            preparation_time INTEGER NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS Orders (
+            order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_number INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            total_price REAL NOT NULL,
+            estimated_time INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            day INTEGER,
+            week INTEGER,
+            month INTEGER,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES Users(user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS OrderItems (
+            order_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            food_name TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            price_at_time REAL NOT NULL,
+            preparation_time INTEGER NOT NULL,
+            FOREIGN KEY (order_id) REFERENCES Orders(order_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS SystemInfo (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            current_day INTEGER DEFAULT 1,
+            current_week INTEGER DEFAULT 1,
+            current_month INTEGER DEFAULT 1,
+            last_order_number INTEGER DEFAULT 0,
+            admin_password TEXT DEFAULT 'admin123'
+        );
+    )";
+
+    char* errMsg = nullptr;
+    rc = sqlite3_exec(db, createTables, nullptr, nullptr, &errMsg);
+
+    if (rc != SQLITE_OK) {
+        cerr << " Table creation error: " << errMsg << endl;
+        sqlite3_free(errMsg);
+        return false;
+    }
+
+    sqlite3_exec(db, "INSERT OR IGNORE INTO SystemInfo (id) VALUES (1);", nullptr, nullptr, nullptr);
+
+    cout << " Database initialized successfully!\n";
+    return true;
+}
+
+// ۝============================================================
+//  DAY AND COUNTER FUNCTIONS
+// ۝============================================================
+
+void saveDayInfo() {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "UPDATE SystemInfo SET current_day = ?, current_week = ?, current_month = ? WHERE id = 1;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    sqlite3_bind_int(stmt, 1, currentDay);
+    sqlite3_bind_int(stmt, 2, currentWeek);
+    sqlite3_bind_int(stmt, 3, currentMonth);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+}
+
+void loadDayInfo() {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT current_day, current_week, current_month FROM SystemInfo WHERE id = 1;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        currentDay = sqlite3_column_int(stmt, 0);
+        currentWeek = sqlite3_column_int(stmt, 1);
+        currentMonth = sqlite3_column_int(stmt, 2);
+    }
+    sqlite3_finalize(stmt);
+}
+
+void saveCounter() {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "UPDATE SystemInfo SET last_order_number = ? WHERE id = 1;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    sqlite3_bind_int(stmt, 1, orderCounter);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+}
+
+void loadCounter() {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT last_order_number FROM SystemInfo WHERE id = 1;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        orderCounter = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+}
+
+// ۝============================================================
+//  ADMIN PASSWORD FUNCTIONS
+// ۝============================================================
+
+string loadAdminPass() {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT admin_password FROM SystemInfo WHERE id = 1;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    string pw = DEFAULT_ADMIN_PASS;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char* p = (const char*)sqlite3_column_text(stmt, 0);
+        if (p) pw = p;
+    }
+    sqlite3_finalize(stmt);
+    return pw;
+}
+
+void saveAdminPass(const string& pw) {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "UPDATE SystemInfo SET admin_password = ? WHERE id = 1;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, pw.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+}
+
+// ۝============================================================
+//  USER DATA FUNCTIONS
+// ۝============================================================
+
+vector<User> loadUsers() {
+    vector<User> users;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT studentID, name, phone, password FROM Users;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        User u;
+        const char* id = (const char*)sqlite3_column_text(stmt, 0);
+        const char* nm = (const char*)sqlite3_column_text(stmt, 1);
+        const char* ph = (const char*)sqlite3_column_text(stmt, 2);
+        const char* pw = (const char*)sqlite3_column_text(stmt, 3);
+        if (id) strncpy(u.studentID, id, 9); u.studentID[9] = '\0';
+        if (nm) strncpy(u.name, nm, 25); u.name[25] = '\0';
+        if (ph) strncpy(u.phone, ph, 10); u.phone[10] = '\0';
+        if (pw) u.password = pw;
+        users.push_back(u);
+    }
+    sqlite3_finalize(stmt);
+    return users;
+}
+
+// ۝============================================================
+//  FOOD DATA FUNCTIONS
+// ۝============================================================
+
+vector<Food> loadFoods() {
+    vector<Food> foods;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT name, price, preparation_time FROM Foods;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        Food fd;
+        const char* nm = (const char*)sqlite3_column_text(stmt, 0);
+        if (nm) fd.name = nm;
+        fd.price = sqlite3_column_double(stmt, 1);
+        fd.preparationTime = sqlite3_column_int(stmt, 2);
+        foods.push_back(fd);
+    }
+    sqlite3_finalize(stmt);
+    return foods;
+}
+
+// ۝============================================================
+//  ORDER FUNCTIONS
+// ۝============================================================
+
+int getQueueWaitTime() {
+    sqlite3_stmt* stmt = nullptr;
+    int totalWaitTime = 0;
+    const char* sql = "SELECT SUM(estimated_time) FROM Orders WHERE day = ? AND status IN ('pending', 'prepared');";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    sqlite3_bind_int(stmt, 1, currentDay);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        totalWaitTime = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return totalWaitTime;
+}
+
+// ۝============================================================
+//  VALIDATION FUNCTIONS
+// ۝============================================================
+
+bool validateStudentID(const string& id) {
+    if (id.size() != 9) return false;
+    if (toUpperStr(id.substr(0, 3)) != "ETS") return false;
+    for (int i = 3; i < 9; i++)
+        if (!isdigit((unsigned char)id[i])) return false;
+    return true;
+}
+
+bool validateName(const string& name) {
+    if (name.empty() || name.size() > 25) return false;
+    for (char c : name)
+        if (!isalpha((unsigned char)c) && c != ' ') return false;
+    return true;
+}
+
+bool validatePhone(const string& phone) {
+    if (phone.size() != 10) return false;
+    for (char c : phone)
+        if (!isdigit((unsigned char)c)) return false;
+    return phone.substr(0, 2) == "07" || phone.substr(0, 2) == "09";
+}
+
+bool idExists(const string& id) {
+    for (const auto& u : loadUsers())
+        if (toUpperStr(string(u.studentID)) == toUpperStr(id)) return true;
+    return false;
+}
+
+int findUser(const vector<User>& users, const string& id) {
+    for (int i = 0; i < (int)users.size(); i++)
+        if (toUpperStr(string(users[i].studentID)) == toUpperStr(id)) return i;
+    return -1;
+}
+
+// ۝============================================================
+//  USER REGISTRATION & LOGIN
+// ۝============================================================
+
+void registerUser() {
+    printHeader("New User Registration");
+
+    string id;
+    while (true) {
+        id = getLineInput(" Enter Student ID (e.g. ETS123456): ");
+        if (!validateStudentID(id)) {
+            cout << " Invalid ID. Must start with ETS followed by exactly 6 digits.\n";
+            continue;
+        }
+        if (idExists(id)) {
+            cout << " This Student ID is already registered.\n";
+            continue;
+        }
+        break;
+    }
+
+    string name;
+    while (true) {
+        name = getLineInput(" Enter Full Name (max 25 chars, letters & spaces): ");
+        if (!validateName(name)) {
+            cout << " Invalid name. Use letters and spaces only, max 25 characters.\n";
+            continue;
+        }
+        break;
+    }
+
+    string phone;
+    while (true) {
+        phone = getLineInput(" Enter Phone Number (10 digits, starts with 07 or 09): ");
+        if (!validatePhone(phone)) {
+            cout << " Invalid phone. Must be 10 digits starting with 07 or 09.\n";
+            continue;
+        }
+        break;
+    }
+
+    cout << " Tip: Use special characters to make your password stronger.\n";
+    string pw, pw2;
+    while (true) {
+        pw = getLineInput(" Create Password: ");
+        pw2 = getLineInput(" Confirm Password: ");
+        if (pw.empty()) {
+            cout << " Password cannot be empty.\n";
+            continue;
+        }
+        if (pw != pw2) {
+            cout << " Passwords do not match. Try again.\n";
+            continue;
+        }
+        break;
+    }
+
+    string sql = "INSERT INTO Users (studentID, name, phone, password) VALUES (?, ?, ?, ?);";
+    sqlite3_stmt* stmt = nullptr;
+    sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, toUpperStr(id).c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, phone.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, pw.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    cout << "\n Registration successful! Welcome, " << name << "!\n";
+    pressEnter();
+}
+
+int loginUser(vector<User>& users) {
+    printHeader("User Login");
+
+    string id = getLineInput("  Enter Student ID: ");
+    int idx = findUser(users, id);
+    if (idx == -1) {
+        cout << "  Student ID not found.\n";
+        pressEnter();
+        return -1;
+    }
+
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        string pw = getLineInput("  Enter Password: ");
+        if (pw == users[idx].password) {
+            cout << "\n  Login successful! Welcome, " << users[idx].name << "!\n";
+            pressEnter();
+            return idx;
+        }
+        int left = 3 - attempt;
+        if (left > 0)
+            cout << "  Wrong password. You have " << left << " attempt(s) left.\n";
+    }
+    cout << "  Too many failed attempts.\n";
+    pressEnter();
+    return -1;
+}
+
+// ۝============================================================
+//  USER ORDERING FUNCTIONS
+// ۝============================================================
+
+bool viewCafeteriaMenu() {
+    printHeader("Cafeteria Menu");
+    vector<Food> foods = loadFoods();
+    if (foods.empty()) {
+        cout << "  No foods available at the moment.\n";
+        pressEnter();
+        return false;
+    }
+    cout << "  " << left << setw(4) << "#"
+         << setw(26) << "Food"
+         << setw(14) << "Price"
+         << "Prep Time\n";
+    printLine();
+    for (int i = 0; i < (int)foods.size(); i++) {
+        cout << "  " << setw(3) << (i+1) << ". "
+             << setw(23) << foods[i].name
+             << setw(14) << (to_string((int)foods[i].price) + " birr")
+             << foods[i].preparationTime << " min\n";
+    }
+    printLine();
+    cout << "\n  Do you want to order now?\n";
+    cout << "  1. Yes\n  2. No\n";
+    int ch = getInt("  Choice: ", 1, 2);
+    return (ch == 1);
+}
+
+void orderFood(const User& user) {
+    vector<Food> foods = loadFoods();
+    if (foods.empty()) {
+        cout << " No foods available to order.\n";
+        pressEnter();
+        return;
+    }
+
+    printHeader("Order Food");
+    cout << " " << left << setw(4) << "#"
+         << setw(26) << "Food"
+         << setw(14) << "Price"
+         << "Prep Time\n";
+    printLine();
+
+    for (int i = 0; i < (int)foods.size(); i++) {
+        cout << " " << setw(3) << (i+1) << ". "
+             << setw(23) << foods[i].name
+             << setw(14) << (to_string((int)foods[i].price) + " birr")
+             << foods[i].preparationTime << " min\n";
+    }
+    printLine();
+
+    int numItems = getInt(" How many different food items? (1-10): ", 1, 10);
+
+    Order o;
+    o.foodCount = 0;
+    o.totalPrice = 0.0f;
+    o.studentID = string(user.studentID);
+    o.customerName = string(user.name);
+    o.customerPhone = string(user.phone);
+    o.prepared = false;
+    o.pickedUp = false;
+    o.day = currentDay;
+    o.week = currentWeek;
+    o.month = currentMonth;
+
+    int ownPrepTime = 0;
+    for (int i = 0; i < numItems; i++) {
+        cout << "\n Item " << (i+1) << ":\n";
+        int choice = getInt(" Select food number: ", 1, (int)foods.size());
+        int qty = getInt(" Enter quantity: ", 1, 50);
+
+        o.foods[o.foodCount] = foods[choice-1].name;
+        o.quantities[o.foodCount] = qty;
+        o.preparationTimes[o.foodCount] = foods[choice-1].preparationTime;
+        o.totalPrice += foods[choice-1].price * qty;
+
+        if (foods[choice-1].preparationTime > ownPrepTime)
+            ownPrepTime = foods[choice-1].preparationTime;
+
+        o.foodCount++;
+    }
+
+    int queueWait = getQueueWaitTime();
+    o.estimatedTime = queueWait + ownPrepTime;
+
+    printLine();
+    cout << " ORDER SUMMARY\n";
+    printLine();
+    for (int i = 0; i < o.foodCount; i++)
+        cout << " - " << o.foods[i] << " x" << o.quantities[i]
+             << " (" << o.preparationTimes[i] << " min)\n";
+
+    cout << " Total Price     : " << fixed << setprecision(2) << o.totalPrice << " birr\n";
+    cout << " Queue Wait      : " << queueWait << " min\n";
+    cout << " Estimated Pickup: " << o.estimatedTime << " minutes\n";
+    printLine();
+
+    string pw = getLineInput(" Confirm your password to place order: ");
+    if (pw != string(user.password)) {
+        cout << " Wrong password. Order cancelled.\n";
+        pressEnter();
+        return;
+    }
+
+    int newOrderNum = orderCounter + 1;
+    int userId = 0;
+
+    sqlite3_stmt* stmt = nullptr;
+    sqlite3_prepare_v2(db, "SELECT user_id FROM Users WHERE studentID = ?;", -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, o.studentID.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        userId = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+
+    if (userId == 0) {
+        cout << " Error: User not found.\n";
+        pressEnter();
+        return;
+    }
+
+    const char* orderSql = "INSERT INTO Orders (order_number, user_id, total_price, estimated_time, status, day, week, month) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?);";
+    sqlite3_prepare_v2(db, orderSql, -1, &stmt, nullptr);
+    sqlite3_bind_int(stmt, 1, newOrderNum);
+    sqlite3_bind_int(stmt, 2, userId);
+    sqlite3_bind_double(stmt, 3, o.totalPrice);
+    sqlite3_bind_int(stmt, 4, o.estimatedTime);
+    sqlite3_bind_int(stmt, 5, o.day);
+    sqlite3_bind_int(stmt, 6, o.week);
+    sqlite3_bind_int(stmt, 7, o.month);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    int realOrderId = 0;
+    sqlite3_prepare_v2(db, "SELECT order_id FROM Orders WHERE order_number = ?;", -1, &stmt, nullptr);
+    sqlite3_bind_int(stmt, 1, newOrderNum);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        realOrderId = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+
+    const char* itemSql = "INSERT INTO OrderItems (order_id, food_name, quantity, price_at_time, preparation_time) VALUES (?, ?, ?, ?, ?);";
+    sqlite3_prepare_v2(db, itemSql, -1, &stmt, nullptr);
+    for (int i = 0; i < o.foodCount; i++) {
+        sqlite3_bind_int(stmt, 1, realOrderId);
+        sqlite3_bind_text(stmt, 2, o.foods[i].c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 3, o.quantities[i]);
+        sqlite3_bind_double(stmt, 4, 0.0);
+        sqlite3_bind_int(stmt, 5, o.preparationTimes[i]);
+        sqlite3_step(stmt);
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+
+    orderCounter = newOrderNum;
+    saveCounter();
+
+    cout << "\n Order placed successfully!\n";
+    cout << " Order Number : #" << newOrderNum << "\n";
+    cout << " Estimated Pickup: " << o.estimatedTime << " minutes\n";
+    pressEnter();
+}
+
+// ۝============================================================
+//  VIEW ORDERS FUNCTIONS
+// ۝============================================================
+
+void viewCurrentOrderStatus(const string& studentID) {
+    printHeader("Current Order Status");
+    cout << "  Feature available in full version\n";
+    pressEnter();
+}
+
+void viewOrderHistory(const string& studentID) {
+    printHeader("Order History");
+    cout << "  Feature available in full version\n";
+    pressEnter();
+}
+
+void viewOrdersMenu(const string& studentID) {
+    while (true) {
+        printHeader("My Orders");
+        cout << "  1. Current Order Status\n";
+        cout << "  2. Order History\n";
+        cout << "  3. Back\n";
+        int ch = getInt("  Choice: ", 1, 3);
+        if (ch == 1) viewCurrentOrderStatus(studentID);
+        else if (ch == 2) viewOrderHistory(studentID);
+        else return;
+    }
+}
+
+// ۝============================================================
+//  USER CHANGE PASSWORD
+// ۝============================================================
+
+void userChangePassword(User& user, vector<User>& users, int idx) {
+    printHeader("Change Password");
+    string oldPw = getLineInput("  Enter current password: ");
+    if (oldPw != user.password) {
+        cout << "  Incorrect password.\n";
+        pressEnter();
+        return;
+    }
+    string newPw, confirm;
+    while (true) {
+        newPw = getLineInput("  Enter new password: ");
+        confirm = getLineInput("  Confirm new password: ");
+        if (newPw.empty()) { cout << "  Password cannot be empty.\n"; continue; }
+        if (newPw != confirm) { cout << "  Passwords do not match.\n"; continue; }
+        break;
+    }
+
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "UPDATE Users SET password = ? WHERE studentID = ?;";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, newPw.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, user.studentID, -1, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    user.password = newPw;
+    users[idx].password = newPw;
+    cout << "  Password changed successfully.\n";
+    pressEnter();
+}
+
+// ۝============================================================
+//  USER MENU
+// ۝============================================================
+
+void userMenu(int userIdx) {
+    vector<User> users = loadUsers();
+    if (userIdx < 0 || userIdx >= (int)users.size()) return;
+    User& user = users[userIdx];
+
+    while (true) {
+        printHeader("User Menu — " + string(user.name));
+        cout << "  1. View Cafeteria Menu\n";
+        cout << "  2. Order Food\n";
+        cout << "  3. View Orders\n";
+        cout << "  4. Change Password\n";
+        cout << "  5. Logout\n";
+        int ch = getInt("  Choice: ", 1, 5);
+
+        if (ch == 1) {
+            bool wantOrder = viewCafeteriaMenu();
+            if (wantOrder) orderFood(user);
+        } else if (ch == 2) {
+            orderFood(user);
+        } else if (ch == 3) {
+            viewOrdersMenu(string(user.studentID));
+        } else if (ch == 4) {
+            userChangePassword(user, users, userIdx);
+        } else {
+            cout << "  Logged out. Goodbye!\n";
+            pressEnter();
+            return;
+        }
+    }
+}
+
+// ۝============================================================
+//  ADMIN - EDIT MENU FUNCTIONS
+// ۝============================================================
+
+void adminInsertFood() {
+    printHeader("Insert New Food");
+
+    string name = getLineInput(" Food Name: ");
+    if (name.empty()) {
+        cout << " Name cannot be empty.\n";
+        pressEnter();
+        return;
+    }
+
+    float price = 0;
+    while (true) {
+        string s = getLineInput(" Price (birr): ");
+        try {
+            price = stof(s);
+            if (price > 0) break;
+        } catch (...) {}
+        cout << " Enter a valid positive price.\n";
+    }
+
+    int prepTime = getInt(" Preparation Time (minutes): ", 1, 300);
+
+    string insertSql = "INSERT INTO Foods (name, price, preparation_time) VALUES (?, ?, ?);";
+    sqlite3_stmt* stmt = nullptr;
+    sqlite3_prepare_v2(db, insertSql.c_str(), -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 2, price);
+    sqlite3_bind_int(stmt, 3, prepTime);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    cout << " Food added successfully.\n";
+    pressEnter();
+}
+
+void adminUpdateFoodPrice() {
+    printHeader("Update Food Price");
+    vector<Food> foods = loadFoods();
+    if (foods.empty()) {
+        cout << " No foods available.\n";
+        pressEnter();
+        return;
+    }
+
+    string name = getLineInput(" Enter food name to update: ");
+    bool found = false;
+
+    for (auto& f : foods) {
+        if (toUpperStr(f.name) == toUpperStr(name)) {
+            float price = 0;
+            while (true) {
+                string s = getLineInput(" New Price (birr): ");
+                try {
+                    price = stof(s);
+                    if (price > 0) break;
+                } catch (...) {}
+                cout << " Enter a valid positive price.\n";
+            }
+            f.price = price;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        cout << " Food not found.\n";
+    } else {
+        sqlite3_stmt* stmt = nullptr;
+        const char* sql = "UPDATE Foods SET price = ? WHERE UPPER(name) = UPPER(?);";
+        sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+        sqlite3_bind_double(stmt, 1, foods[0].price);
+        sqlite3_bind_text(stmt, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        cout << " Price updated successfully.\n";
+    }
+    pressEnter();
+}
+
+void adminDeleteFood() {
+    printHeader("Delete Food");
+    string name = getLineInput(" Enter food name to delete: ");
+
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "DELETE FROM Foods WHERE UPPER(name) = UPPER(?);";
+    sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc == SQLITE_DONE) {
+        cout << " Food deleted successfully.\n";
+    } else {
+        cout << " Food not found.\n";
+    }
+    pressEnter();
+}
+
+void adminViewFoods() {
+    printHeader("Food List");
+    vector<Food> foods = loadFoods();
+    if (foods.empty()) {
+        cout << " No foods available.\n";
+        pressEnter();
+        return;
+    }
+    cout << "  " << left << setw(4) << "#"
+         << setw(26) << "Food"
+         << setw(14) << "Price"
+         << "Prep Time\n";
+    printLine();
+    for (int i = 0; i < (int)foods.size(); i++) {
+        cout << "  " << setw(3) << (i+1) << ". "
+             << setw(23) << foods[i].name
+             << setw(14) << (to_string((int)foods[i].price) + " birr")
+             << foods[i].preparationTime << " min\n";
+    }
+    pressEnter();
+}
+
+void adminEditMenu() {
+    while (true) {
+        printHeader("Edit Menu");
+        cout << "  1. Insert New Food\n";
+        cout << "  2. Update Food Price\n";
+        cout << "  3. Delete Food\n";
+        cout << "  4. View Foods\n";
+        cout << "  5. Back\n";
+        int ch = getInt("  Choice: ", 1, 5);
+        if (ch == 1) adminInsertFood();
+        else if (ch == 2) adminUpdateFoodPrice();
+        else if (ch == 3) adminDeleteFood();
+        else if (ch == 4) adminViewFoods();
+        else return;
+    }
+}
+
+// ۝============================================================
+//  ADMIN - ORDER MANAGEMENT FUNCTIONS
+// ۝============================================================
+
+void adminViewWaitingOrders() {
+    printHeader("Waiting Orders");
+    cout << "  Feature available in full version\n";
+    pressEnter();
+}
+
+void adminMarkPrepared() {
+    printHeader("Mark Order as Prepared");
+    cout << "  Feature available in full version\n";
+    pressEnter();
+}
+
+void adminViewPreparedUnpicked() {
+    printHeader("Prepared but Unpicked Orders");
+    cout << "  Feature available in full version\n";
+    pressEnter();
+}
+
+void adminMarkPickedUp() {
+    printHeader("Mark Order as Picked Up");
+    cout << "  Feature available in full version\n";
+    pressEnter();
+}
+
+// ۝============================================================
+//  ADMIN - REPORTS & SYSTEM CONTROL (MEMBER 5)
+//  Written by: Hana Berhe ETS0690/17
+// ۝============================================================
+
+void adminViewCustomers() {
+    printHeader("Customer Information");
+    vector<User> users = loadUsers();
+    if (users.empty()) {
+        cout << "  No registered users.\n";
+        pressEnter();
+        return;
+    }
+    cout << "  " << left << setw(12) << "Student ID"
+         << setw(28) << "Name"
+         << "Phone\n";
+    printLine();
+    for (const auto& u : users)
+        cout << "  " << setw(12) << u.studentID
+             << setw(28) << u.name
+             << u.phone << "\n";
+    pressEnter();
+}
+
+void generateReport(const string& label, int filterDay, int filterWeek, int filterMonth) {
+    sqlite3_stmt* stmt = nullptr;
+    float totalRevenue = 0;
+    int totalOrders = 0, pickedUp = 0, unpicked = 0;
+
+    string sql = "SELECT o.total_price, o.status, oi.food_name, oi.quantity "
+                 "FROM Orders o LEFT JOIN OrderItems oi ON o.order_id = oi.order_id WHERE 1=1";
+
+    if (filterDay != -1) sql += " AND o.day = " + to_string(filterDay);
+    if (filterWeek != -1) sql += " AND o.week = " + to_string(filterWeek);
+    if (filterMonth != -1) sql += " AND o.month = " + to_string(filterMonth);
+
+    int rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) {
+        cout << "  Database error generating report.\n";
+        pressEnter();
+        return;
+    }
+
+    vector<string> foodNames;
+    vector<int> foodSales;
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        float price = sqlite3_column_double(stmt, 0);
+        string status = (const char*)sqlite3_column_text(stmt, 1);
+        const char* foodName = (const char*)sqlite3_column_text(stmt, 2);
+        int qty = sqlite3_column_int(stmt, 3);
+
+        totalRevenue += price;
+        totalOrders++;
+        if (status == "pickedup") pickedUp++;
+        else unpicked++;
+
+        if (foodName && qty > 0) {
+            bool found = false;
+            for (int j = 0; j < (int)foodNames.size(); j++) {
+                if (toUpperStr(foodNames[j]) == toUpperStr(foodName)) {
+                    foodSales[j] += qty;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                foodNames.push_back(foodName);
+                foodSales.push_back(qty);
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    printHeader(label + " Report");
+    cout << " Total Orders    : " << totalOrders << "\n";
+    cout << " Total Revenue   : " << fixed << setprecision(2) << totalRevenue << " birr\n";
+    cout << " Picked Up       : " << pickedUp << "\n";
+    cout << " Unpicked        : " << unpicked << "\n";
+
+    if (!foodNames.empty()) {
+        cout << "\n Foods Sold:\n";
+        int maxSales = 0;
+        string mostOrdered;
+        for (int i = 0; i < (int)foodNames.size(); i++) {
+            cout << " - " << foodNames[i] << ": " << foodSales[i] << " units\n";
+            if (foodSales[i] > maxSales) {
+                maxSales = foodSales[i];
+                mostOrdered = foodNames[i];
+            }
+        }
+        if (!mostOrdered.empty())
+            cout << "\n Most Ordered    : " << mostOrdered << " (" << maxSales << " units)\n";
+    }
+    pressEnter();
+}
+
+void adminReports() {
+    while (true) {
+        printHeader("Reports");
+        cout << "  1. Daily Report (Day " << currentDay << ")\n";
+        cout << "  2. Weekly Report (Week " << currentWeek << ")\n";
+        cout << "  3. Monthly Report (Month " << currentMonth << ")\n";
+        cout << "  4. Back\n";
+        int ch = getInt("  Choice: ", 1, 4);
+        if (ch == 1) generateReport("Daily", currentDay, -1, -1);
+        else if (ch == 2) generateReport("Weekly", -1, currentWeek, -1);
+        else if (ch == 3) generateReport("Monthly", -1, -1, currentMonth);
+        else return;
+    }
+}
+
+void adminChangeDay() {
+    printHeader("Change Day");
+    cout << "  Current: Day " << currentDay << " Week " << currentWeek << " Month " << currentMonth << "\n\n";
+    cout << "  Advance to next day?\n";
+    cout << "  1. Yes\n  2. No\n";
+    int ch = getInt("  Choice: ", 1, 2);
+    if (ch == 2) return;
+
+    currentDay++;
+    if (currentDay % 7 == 1 && currentDay > 1) currentWeek++;
+    if (currentDay % 30 == 1 && currentDay > 1) currentMonth++;
+
+    orderCounter = 0;
+    saveDayInfo();
+    saveCounter();
+
+    cout << "  Day advanced. Now: Day " << currentDay << " Week " << currentWeek << " Month " << currentMonth << "\n";
+    pressEnter();
+}
+
+void adminChangePassword() {
+    printHeader("Admin Change Password");
+
+    string adminPw = loadAdminPass();
+    string oldPw = getLineInput("  Enter current password: ");
+    if (oldPw != adminPw) {
+        cout << "  Incorrect password.\n";
+        pressEnter();
+        return;
+    }
+
+    string newPw, confirm;
+    while (true) {
+        newPw = getLineInput("  Enter new password: ");
+        confirm = getLineInput("  Confirm new password: ");
+        if (newPw.empty()) { cout << "  Password cannot be empty.\n"; continue; }
+        if (newPw != confirm) { cout << "  Passwords do not match.\n"; continue; }
+        break;
+    }
+    saveAdminPass(newPw);
+    cout << "  Password changed successfully.\n";
+    pressEnter();
+}
+
+void adminMenu() {
+    while (true) {
+        printHeader("Admin Menu");
+        cout << "  Day " << currentDay << " | Week " << currentWeek << " | Month " << currentMonth << "\n\n";
+        cout << "  1. Edit Menu\n";
+        cout << "  2. View Waiting Orders\n";
+        cout << "  3. View Prepared Orders\n";
+        cout << "  4. Mark Order as Prepared\n";
+        cout << "  5. Mark Order as Picked Up\n";
+        cout << "  6. View Customers\n";
+        cout << "  7. Reports\n";
+        cout << "  8. Change Day\n";
+        cout << "  9. Change Password\n";
+        cout << "  10. Logout\n";
+        int ch = getInt("  Choice: ", 1, 10);
+        if (ch == 1) adminEditMenu();
+        else if (ch == 2) adminViewWaitingOrders();
+        else if (ch == 3) adminViewPreparedUnpicked();
+        else if (ch == 4) adminMarkPrepared();
+        else if (ch == 5) adminMarkPickedUp();
+        else if (ch == 6) adminViewCustomers();
+        else if (ch == 7) adminReports();
+        else if (ch == 8) adminChangeDay();
+        else if (ch == 9) adminChangePassword();
+        else {
+            cout << "  Admin logged out.\n";
+            pressEnter();
+            return;
+        }
+    }
+}
+
+void adminLogin() {
+    printHeader("Admin Login");
+    string adminPw = loadAdminPass();
+    string entered = getLineInput("  Enter Admin Password: ");
+    if (entered != adminPw) {
+        cout << "  Incorrect password.\n";
+        pressEnter();
+        return;
+    }
+    cout << "  Access granted.\n";
+    pressEnter();
+    adminMenu();
+}
+
+// ۝============================================================
+//  USER SECTION MENU
+// ۝============================================================
+
+void userPartMenu() {
+    while (true) {
+        printHeader("User Section");
+        cout << "  1. New User Registration\n";
+        cout << "  2. Existing User Login\n";
+        cout << "  3. Back\n";
+        int ch = getInt("  Choice: ", 1, 3);
+        if (ch == 1) {
+            registerUser();
+        } else if (ch == 2) {
+            vector<User> users = loadUsers();
+            int idx = loginUser(users);
+            if (idx != -1) userMenu(idx);
+        } else {
+            return;
+        }
+    }
+}
+
+// ۝============================================================
+//  MAIN FUNCTION
+// ۝============================================================
+
+int main() {
+    initializeDatabase();
+    loadDayInfo();
+    loadCounter();
+
+    while (true) {
+        printHeader("Main Menu");
+        cout << "  1. User\n";
+        cout << "  2. Admin\n";
+        cout << "  3. Exit\n";
+        int ch = getInt("  Choice: ", 1, 3);
+        if (ch == 1) userPartMenu();
+        else if (ch == 2) adminLogin();
+        else {
+            cout << "\n  Thank you for using " << CAFETERIA_NAME << ". Goodbye!\n\n";
+            return 0;
+        }
+    }
+}
